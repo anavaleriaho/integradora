@@ -1,92 +1,96 @@
-import { useState } from 'react';
-import {
-  Users,
-  TriangleAlert,
-  CircleAlert,
-  CircleCheck,
-  Search,
-  Plus,
-  RefreshCw,
-  X,
-} from 'lucide-react';
+import React, { useEffect, useState, useMemo } from 'react';
+import { Users, TriangleAlert, CircleAlert, CircleCheck, Search, RefreshCw, X } from 'lucide-react';
 import Header from '../components/Header';
 import TarjetaResumen from '../components/alumnos/TarjetaResumen';
 import TablaAlumnos from '../components/alumnos/TablaAlumnos';
 import ResumenRapido from '../components/alumnos/ResumenRapido';
-import AgregarAlumno from '../components/alumnos/AgregarAlumno';
-import type { NuevoAlumno } from '../components/alumnos/AgregarAlumno';
-import { alumnos as alumnosIniciales } from '../data/alumnos';
-import { cargarAlumnos } from '../data/cargarAlumnos';
-import type { Alumno, NivelRiesgo } from '../types';
+import { getEstudiantes, type EstudianteAPI } from '../services/api';
 import '../styles/alumnos.css';
-import { TablaEstudiantesAPI } from "../components/alumnos/TablaAlumnos";
 
 const POR_PAGINA = 7;
 
-const normalizarMatricula = (m: string) =>
-  m.replace(/[^0-9a-z]/gi, '').toLowerCase();
-
 interface Filtros {
   busqueda: string;
-  niveles: Record<NivelRiesgo, boolean>;
+  riesgo: string;
   carrera: string;
-  semestre: string;
+  cuatrimestre: string;
+  grupo: string;
 }
 
 const filtrosIniciales: Filtros = {
   busqueda: '',
-  niveles: { alto: true, medio: true, bajo: true },
+  riesgo: 'todos',
   carrera: 'todas',
-  semestre: 'todos',
+  cuatrimestre: 'todos',
+  grupo: 'todos',
 };
 
-
-
 export default function Alumnos() {
+  const [alumnos, setAlumnos] = useState<EstudianteAPI[]>([]);
+  const [cargando, setCargando] = useState(true);
   const [filtros, setFiltros] = useState<Filtros>(filtrosIniciales);
   const [pagina, setPagina] = useState(1);
-  const [agregando, setAgregando] = useState(false);
   const [actualizando, setActualizando] = useState(false);
-  const [ultimaActualizacion, setUltimaActualizacion] = useState(() => new Date());
-  const [errorActualizacion, setErrorActualizacion] = useState('');
 
-  const [alumnos, setAlumnos] = useState<Alumno[]>(alumnosIniciales);
+  const cargarDatos = async () => {
+    try {
+      setActualizando(true);
+      const data = await getEstudiantes();
+      setAlumnos(Array.isArray(data) ? data : []);
+    } catch (err) {
+      console.error("Error al cargar datos:", err);
+    } finally {
+      setCargando(false);
+      setActualizando(false);
+    }
+  };
+
+  useEffect(() => {
+    cargarDatos();
+  }, []);
+
+  const carrerasDisponibles = useMemo(() => {
+    return Array.from(new Set(alumnos.map((a) => a.carrera).filter(Boolean)));
+  }, [alumnos]);
+
+  const cuatrimestresDisponibles = Array.from({ length: 12 }, (_, i) => i + 1);
+  const gruposDisponibles = ['A', 'B', 'C'];
+
   const total = alumnos.length;
-  const contar = (n: NivelRiesgo) =>
-    alumnos.filter((a) => a.riesgo === n).length;
-  const porcentaje = (n: NivelRiesgo) =>
-    total === 0 ? '0.0' : ((contar(n) / total) * 100).toFixed(1);
+  const contar = (riesgo: string) => alumnos.filter((a) => (a.riesgo || '').toLowerCase() === riesgo).length;
+  const porcentaje = (riesgo: string) => (total === 0 ? '0.0' : ((contar(riesgo) / total) * 100).toFixed(1));
 
-  const carreras = [...new Set(alumnos.map((a) => a.carrera))];
-  const semestres = Array.from({ length: 12 }, (_, i) => i + 1);
+  const filtrados = useMemo(() => {
+    return alumnos.filter((a) => {
+      const texto = (filtros.busqueda || "").toLowerCase();
+      const coincideTexto =
+        filtros.busqueda === '' ||
+        (a.nombre_completo || '').toLowerCase().includes(texto) ||
+        (a.matricula || '').toLowerCase().includes(texto) ||
+        (a.carrera || '').toLowerCase().includes(texto);
 
-  const filtrados = alumnos.filter((a) => {
-    const texto = filtros.busqueda.toLowerCase();
-    const coincideTexto =
-      a.nombre.toLowerCase().includes(texto) ||
-      a.matricula.toLowerCase().includes(texto) ||
-      a.carrera.toLowerCase().includes(texto);
-    const coincideCarrera =
-      filtros.carrera === 'todas' || a.carrera === filtros.carrera;
-    const coincideSemestre =
-      filtros.semestre === 'todos' || a.semestre === Number(filtros.semestre);
-    return (
-      coincideTexto &&
-      filtros.niveles[a.riesgo] &&
-      coincideCarrera &&
-      coincideSemestre
-    );
-  });
+      const coincideRiesgo =
+        filtros.riesgo === 'todos' || (a.riesgo || '').toLowerCase() === filtros.riesgo.toLowerCase();
+
+      const coincideCarrera =
+        filtros.carrera === 'todas' || (a.carrera || '').toLowerCase() === filtros.carrera.toLowerCase();
+
+      const coincideCuatrimestre =
+        filtros.cuatrimestre === 'todos' || String(a.cuatrimestre ?? 1) === filtros.cuatrimestre;
+
+      const coincideGrupo =
+        filtros.grupo === 'todos' || (a.grupo || '').toUpperCase() === filtros.grupo.toUpperCase();
+
+      return coincideTexto && coincideRiesgo && coincideCarrera && coincideCuatrimestre && coincideGrupo;
+    });
+  }, [alumnos, filtros]);
 
   const totalPaginas = Math.max(1, Math.ceil(filtrados.length / POR_PAGINA));
   const paginaActual = Math.min(pagina, totalPaginas);
-  const visibles = filtrados.slice(
-    (paginaActual - 1) * POR_PAGINA,
-    paginaActual * POR_PAGINA
-  );
+  const visibles = filtrados.slice((paginaActual - 1) * POR_PAGINA, paginaActual * POR_PAGINA);
 
   const cambiarFiltros = (cambios: Partial<Filtros>) => {
-    setFiltros({ ...filtros, ...cambios });
+    setFiltros((prev) => ({ ...prev, ...cambios }));
     setPagina(1);
   };
 
@@ -95,147 +99,94 @@ export default function Alumnos() {
     setPagina(1);
   };
 
-  // Vuelve a pedir la lista con los datos más recientes (asistencia, promedio, riesgo...)
-  const actualizarLista = async () => {
-    setActualizando(true);
-    setErrorActualizacion('');
-    try {
-      setAlumnos(await cargarAlumnos());
-      setUltimaActualizacion(new Date());
-    } catch {
-      setErrorActualizacion('No se pudo actualizar la lista. Inténtalo de nuevo.');
-    } finally {
-      setActualizando(false);
-    }
-  };
-
-  const horaActualizacion = ultimaActualizacion.toLocaleTimeString('es-MX', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-
-  // Devuelve un mensaje de error si la matrícula ya la tiene otro alumno
-  const editarAlumno = (
-    id: number,
-    datos: { nombre: string; matricula: string }
-  ): string | null => {
-    const repetida = alumnos.some(
-      (a) =>
-        a.id !== id &&
-        normalizarMatricula(a.matricula) === normalizarMatricula(datos.matricula)
-    );
-    if (repetida) return 'Ya existe otro alumno con esa matrícula.';
-
-    setAlumnos((prev) =>
-      prev.map((a) => (a.id === id ? { ...a, ...datos } : a))
-    );
-    return null;
-  };
-
-  // Por ahora solo se agrega en pantalla; cuando exista el backend se guardará en la base de datos
-  const agregarAlumno = (datos: NuevoAlumno): string | null => {
-    const repetida = alumnos.some(
-      (a) =>
-        normalizarMatricula(a.matricula) === normalizarMatricula(datos.matricula)
-    );
-    if (repetida) return 'Ya existe un alumno con esa matrícula.';
-
-    const nuevo: Alumno = {
-      id: Math.max(0, ...alumnos.map((a) => a.id)) + 1,
-      ...datos,
-      riesgo: 'bajo',
-      probabilidad: 0,
-      factores: [],
-      asistencia: 0,
-      promedio: 0,
-      reprobadas: 0,
-    };
-    setAlumnos((prev) => [nuevo, ...prev]);
-    setPagina(1);
-    return null;
-  };
-
-  const eliminarAlumno = (id: number) => {
-    setAlumnos((prev) => prev.filter((a) => a.id !== id));
-  };
-
-  // El selector de la barra superior se calcula a partir de los niveles activos
-  const activos = (Object.keys(filtros.niveles) as NivelRiesgo[]).filter(
-    (n) => filtros.niveles[n]
-  );
-  const valorNivel =
-    activos.length === 3 ? 'todos' : activos.length === 1 ? activos[0] : 'varios';
-
-  const hayFiltros =
-    filtros.busqueda !== '' ||
-    valorNivel !== 'todos' ||
-    filtros.carrera !== 'todas' ||
-    filtros.semestre !== 'todos';
-
-  const elegirNivel = (valor: string) => {
-    if (valor === 'todos') {
-      cambiarFiltros({ niveles: { alto: true, medio: true, bajo: true } });
-    } else if (valor === 'alto' || valor === 'medio' || valor === 'bajo') {
-      cambiarFiltros({
-        niveles: {
-          alto: valor === 'alto',
-          medio: valor === 'medio',
-          bajo: valor === 'bajo',
-        },
-      });
-    }
-  };
-
   return (
     <>
-      <Header
-        titulo="Alumnos"
-        subtitulo="Consulta y gestiona la información de los estudiantes."
-      />
-      <div>
-      <TablaEstudiantesAPI />
-    </div>
+      <Header titulo="Alumnos" subtitulo="Consulta y gestiona la información de los estudiantes." />
+      
       <div className="pagina">
+        {/* Tarjetas de Resumen Superiores */}
         <section className="al-tarjetas">
-          <TarjetaResumen
-            tipo="total"
-            icono={<Users size={30} />}
-            titulo="Total de alumnos"
-            numero={total}
-            descripcion="registrados"
-          />
-          
-  
-          <TarjetaResumen
-            tipo="alto"
-            icono={<TriangleAlert size={30} />}
-            titulo="Riesgo alto"
-            numero={contar('alto')}
-            descripcion={`${porcentaje('alto')}% del total`}
-          />
-          <TarjetaResumen
-            tipo="medio"
-            icono={<CircleAlert size={30} />}
-            titulo="Riesgo medio"
-            numero={contar('medio')}
-            descripcion={`${porcentaje('medio')}% del total`}
-          />
-          <TarjetaResumen
-            tipo="bajo"
-            icono={<CircleCheck size={30} />}
-            titulo="Riesgo bajo"
-            numero={contar('bajo')}
-            descripcion={`${porcentaje('bajo')}% del total`}
-          />
+          <TarjetaResumen tipo="total" icono={<Users size={30} />} titulo="Total de alumnos" numero={total} descripcion="registrados" />
+          <TarjetaResumen tipo="alto" icono={<TriangleAlert size={30} />} titulo="Riesgo alto" numero={contar('alto')} descripcion={`${porcentaje('alto')}% del total`} />
+          <TarjetaResumen tipo="medio" icono={<CircleAlert size={30} />} titulo="Riesgo medio" numero={contar('medio')} descripcion={`${porcentaje('medio')}% del total`} />
+          <TarjetaResumen tipo="bajo" icono={<CircleCheck size={30} />} titulo="Riesgo bajo" numero={contar('bajo')} descripcion={`${porcentaje('bajo')}% del total`} />
         </section>
-      </div>
 
-      {agregando && (
-        <AgregarAlumno
-          onAgregar={agregarAlumno}
-          onCerrar={() => setAgregando(false)}
-        />
-      )}
+        {/* Barra de Filtros */}
+        <section className="al-toolbar">
+          <div className="al-buscador">
+            <Search size={18} />
+            <input
+              type="text"
+              placeholder="Buscar alumno (nombre, matrícula...)"
+              value={filtros.busqueda}
+              onChange={(e) => cambiarFiltros({ busqueda: e.target.value })}
+            />
+          </div>
+
+          <select className="al-select" value={filtros.riesgo} onChange={(e) => cambiarFiltros({ riesgo: e.target.value })}>
+            <option value="todos">Todos los niveles de riesgo</option>
+            <option value="alto">Riesgo alto</option>
+            <option value="medio">Riesgo medio</option>
+            <option value="bajo">Riesgo bajo</option>
+          </select>
+
+          <select className="al-select" value={filtros.carrera} onChange={(e) => cambiarFiltros({ carrera: e.target.value })}>
+            <option value="todas">Todas las carreras</option>
+            {carrerasDisponibles.map((c) => (
+              <option key={c} value={c}>{c}</option>
+            ))}
+          </select>
+
+          <select className="al-select" value={filtros.cuatrimestre} onChange={(e) => cambiarFiltros({ cuatrimestre: e.target.value })}>
+            <option value="todos">Todos los cuatrimestres</option>
+            {cuatrimestresDisponibles.map((c) => (
+              <option key={c} value={String(c)}>{c}° Cuatrimestre</option>
+            ))}
+          </select>
+
+          <select className="al-select" value={filtros.grupo} onChange={(e) => cambiarFiltros({ grupo: e.target.value })}>
+            <option value="todos">Todos los grupos</option>
+            {gruposDisponibles.map((g) => (
+              <option key={g} value={g}>Grupo {g}</option>
+            ))}
+          </select>
+
+          {(filtros.busqueda || filtros.riesgo !== 'todos' || filtros.carrera !== 'todas' || filtros.cuatrimestre !== 'todos' || filtros.grupo !== 'todos') && (
+            <button className="al-limpiar" onClick={limpiar}>
+              <X size={14} /> Limpiar
+            </button>
+          )}
+
+          <button className="al-actualizar" onClick={cargarDatos} disabled={actualizando}>
+            <RefreshCw size={18} className={actualizando ? 'al-girando' : ''} />
+            {actualizando ? 'Actualizando...' : 'Actualizar lista'}
+          </button>
+        </section>
+
+        {/* Contenedor Principal: Tabla arriba y Resumen Rápido abajo */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', width: '100%' }}>
+          {cargando ? (
+            <p style={{ padding: '40px', textAlign: 'center', color: '#64748b' }}>Cargando alumnos desde la base de datos...</p>
+          ) : (
+            <>
+              <TablaAlumnos
+                lista={visibles}
+                totalFiltrados={filtrados.length}
+                pagina={paginaActual}
+                totalPaginas={totalPaginas}
+                onPagina={setPagina}
+                onRecargar={cargarDatos}
+              />
+
+              {/* Mensaje de Resumen Rápido posicionado abajo */}
+              <div style={{ marginTop: '8px', maxWidth: '420px' }}>
+                <ResumenRapido altos={contar('alto')} />
+              </div>
+            </>
+          )}
+        </div>
+      </div>
     </>
   );
 }

@@ -6,6 +6,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from db import get_db
+from datetime import date, timedelta
+
 
 app = FastAPI(title="API Sistema de Riesgo Académico")
 
@@ -28,7 +30,7 @@ except Exception as e:
     print(f"❌ Error al cargar el modelo: {e}")
     modelo_rf = None
 
-# Endpoint 1: Listar todos los estudiantes para la Tabla General de React
+#endpoint 1 para listar todos los estudiantes con sus métricas y predicciones
 @app.get("/api/estudiantes")
 def listar_estudiantes(db: Session = Depends(get_db)):
     try:
@@ -37,19 +39,37 @@ def listar_estudiantes(db: Session = Depends(get_db)):
                 e.id_estudiante,
                 e.matricula,
                 CONCAT(e.nombre, ' ', e.apellido_paterno, ' ', COALESCE(e.apellido_materno, '')) AS nombre_completo,
-                c.clave AS carrera,
-                g.nombre_grupo AS grupo,
-                p.riesgo,
-                p.probabilidad
+                COALESCE(c.clave, 'N/A') AS carrera,
+                COALESCE(g.cuatrimestre, 1) AS cuatrimestre,
+                COALESCE(g.nombre_grupo, 'A') AS grupo,
+                COALESCE(p.riesgo, 'sin evaluar') AS riesgo,
+                COALESCE(p.probabilidad, 0.0) AS probabilidad,
+                COALESCE(AVG(cal.calificacion), 0.0) AS promedio,
+                COALESCE(AVG(asis.porcentaje), 0.0) AS asistencia,
+                COUNT(CASE WHEN cal.calificacion < 7.0 THEN 1 END) AS reprobadas
             FROM estudiantes e
             LEFT JOIN carreras c ON e.id_carrera = c.id_carrera
             LEFT JOIN inscripciones i ON e.id_estudiante = i.id_estudiante
             LEFT JOIN grupos g ON i.id_grupo = g.id_grupo
+            LEFT JOIN cursamiento_materia cm ON i.id_inscripcion = cm.id_inscripcion
+            LEFT JOIN calificaciones cal ON cm.id_cursamiento = cal.id_cursamiento
+            LEFT JOIN asistencias asis ON cm.id_cursamiento = asis.id_cursamiento
             LEFT JOIN (
                 SELECT DISTINCT ON (id_estudiante) id_estudiante, riesgo, probabilidad
                 FROM predicciones_riesgo
                 ORDER BY id_estudiante, fecha_prediccion DESC
             ) p ON e.id_estudiante = p.id_estudiante
+            GROUP BY 
+                e.id_estudiante, 
+                e.matricula, 
+                e.nombre, 
+                e.apellido_paterno, 
+                e.apellido_materno, 
+                c.clave, 
+                g.cuatrimestre, 
+                g.nombre_grupo, 
+                p.riesgo, 
+                p.probabilidad
             ORDER BY e.id_estudiante ASC;
         """)
         
@@ -60,13 +80,134 @@ def listar_estudiantes(db: Session = Depends(get_db)):
                 "id_estudiante": r.id_estudiante,
                 "matricula": r.matricula,
                 "nombre_completo": r.nombre_completo.strip(),
-                "carrera": r.carrera or "N/A",
-                "grupo": r.grupo or "N/A",
-                "riesgo": r.riesgo or "sin evaluar",
-                "probabilidad": float(r.probabilidad) if r.probabilidad else 0.0
+                "carrera": r.carrera,
+                "cuatrimestre": int(r.cuatrimestre),
+                "grupo": r.grupo,
+                "promedio": round(float(r.promedio), 1),
+                "asistencia": round(float(r.asistencia), 1),
+                "reprobadas": int(r.reprobadas),
+                "riesgo": r.riesgo,
+                "probabilidad": float(r.probabilidad)
             })
         return lista
     except Exception as e:
+        print("Error en listar_estudiantes:", e)
+        raise HTTPException(status_code=500, detail=str(e))
+    
+# Endpoint 1.3: Listar todos los estudiantes para la Tabla General de React
+@app.get("/api/estudiantes/{id_estudiante}/detalle")
+def obtener_detalle_estudiante(id_estudiante: int, db: Session = Depends(get_db)):
+    try:
+        # 1. Datos básicos e indicadores principales
+        query_general = text("""
+            SELECT 
+                e.id_estudiante,
+                e.matricula,
+                CONCAT(e.nombre, ' ', e.apellido_paterno, ' ', COALESCE(e.apellido_materno, '')) AS nombre_completo,
+                c.clave AS carrera,
+                g.cuatrimestre,
+                g.nombre_grupo AS grupo,
+                p.riesgo,
+                p.probabilidad,
+                COALESCE(AVG(cal.calificacion), 0.0) AS promedio,
+                COALESCE(AVG(asis.porcentaje), 0.0) AS asistencia
+            FROM estudiantes e
+            LEFT JOIN carreras c ON e.id_carrera = c.id_carrera
+            LEFT JOIN inscripciones i ON e.id_estudiante = i.id_estudiante
+            LEFT JOIN grupos g ON i.id_grupo = g.id_grupo
+            LEFT JOIN cursamiento_materia cm ON i.id_inscripcion = cm.id_inscripcion
+            LEFT JOIN calificaciones cal ON cm.id_cursamiento = cal.id_cursamiento
+            LEFT JOIN asistencias asis ON cm.id_cursamiento = asis.id_cursamiento
+            LEFT JOIN (
+                SELECT DISTINCT ON (id_estudiante) id_estudiante, riesgo, probabilidad
+                FROM predicciones_riesgo
+                ORDER BY id_estudiante, fecha_prediccion DESC
+            ) p ON e.id_estudiante = p.id_estudiante
+            WHERE e.id_estudiante = :id
+            GROUP BY e.id_estudiante, c.clave, g.cuatrimestre, g.nombre_grupo, p.riesgo, p.probabilidad;
+        """)
+        estudiante = db.execute(query_general, {"id": id_estudiante}).fetchone()
+
+        if not estudiante:
+            raise HTTPException(status_code=404, detail="Estudiante no encontrado")
+
+        # 2. Materias reprobadas (calificación menor a 7.0)
+        query_materias = text("""
+            SELECT 
+                m.nombre AS materia,
+                cal.calificacion
+            FROM estudiantes e
+            JOIN inscripciones i ON e.id_estudiante = i.id_estudiante
+            JOIN cursamiento_materia cm ON i.id_inscripcion = cm.id_inscripcion
+            JOIN grupo_materia gm ON cm.id_grupo_materia = gm.id_grupo_materia
+            JOIN materias m ON gm.id_materia = m.id_materia
+            JOIN calificaciones cal ON cm.id_cursamiento = cal.id_cursamiento
+            WHERE e.id_estudiante = :id AND cal.calificacion < 7.0;
+        """)
+        materias_reprobadas = db.execute(query_materias, {"id": id_estudiante}).fetchall()
+
+        return {
+            "id_estudiante": estudiante.id_estudiante,
+            "matricula": estudiante.matricula,
+            "nombre_completo": estudiante.nombre_completo.strip(),
+            "carrera": estudiante.carrera or "N/A",
+            "cuatrimestre": estudiante.cuatrimestre or 1,
+            "grupo": estudiante.grupo or "A",
+            "promedio": round(float(estudiante.promedio), 1),
+            "asistencia": round(float(estudiante.asistencia), 1),
+            "riesgo": estudiante.riesgo or "sin evaluar",
+            "probabilidad": float(estudiante.probabilidad) if estudiante.probabilidad else 0.0,
+            "materias_reprobadas": [
+                {"nombre": m.materia, "calificacion": float(m.calificacion)}
+                for m in materias_reprobadas
+            ]
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- ENDPOINT 1.1: MODIFICAR ALUMNO EN POSTGRESQL ---
+@app.put("/api/estudiantes/{id_estudiante}")
+def actualizar_estudiante(id_estudiante: int, datos: dict, db: Session = Depends(get_db)):
+    try:
+        nombre_partes = datos.get("nombre_completo", "").strip().split(" ")
+        nombre = nombre_partes[0] if len(nombre_partes) > 0 else ""
+        apellido_paterno = nombre_partes[1] if len(nombre_partes) > 1 else ""
+        apellido_materno = " ".join(nombre_partes[2:]) if len(nombre_partes) > 2 else ""
+
+        query_update = text("""
+            UPDATE estudiantes
+            SET matricula = :matricula,
+                nombre = :nombre,
+                apellido_paterno = :apellido_paterno,
+                apellido_materno = :apellido_materno
+            WHERE id_estudiante = :id;
+        """)
+        db.execute(query_update, {
+            "id": id_estudiante,
+            "matricula": datos.get("matricula"),
+            "nombre": nombre,
+            "apellido_paterno": apellido_paterno,
+            "apellido_materno": apellido_materno
+        })
+        db.commit()
+        return {"mensaje": "Estudiante actualizado correctamente en PostgreSQL"}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- ENDPOINT 1.2: ELIMINAR ALUMNO EN POSTGRESQL ---
+@app.delete("/api/estudiantes/{id_estudiante}")
+def eliminar_estudiante(id_estudiante: int, db: Session = Depends(get_db)):
+    try:
+        # Eliminar registros dependientes primero para evitar fallos de llave foránea
+        db.execute(text("DELETE FROM predicciones_riesgo WHERE id_estudiante = :id;"), {"id": id_estudiante})
+        db.execute(text("DELETE FROM cursamiento_materia WHERE id_inscripcion IN (SELECT id_inscripcion FROM inscripciones WHERE id_estudiante = :id);"), {"id": id_estudiante})
+        db.execute(text("DELETE FROM inscripciones WHERE id_estudiante = :id;"), {"id": id_estudiante})
+        db.execute(text("DELETE FROM estudiantes WHERE id_estudiante = :id;"), {"id": id_estudiante})
+        db.commit()
+        return {"mensaje": "Estudiante eliminado correctamente de PostgreSQL"}
+    except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
 # Endpoint 2: Predicción individual por ID de estudiante
@@ -76,17 +217,20 @@ def predecir_riesgo_estudiante(id_estudiante: int, db: Session = Depends(get_db)
         raise HTTPException(status_code=500, detail="El modelo no está disponible")
 
     try:
+        # Consulta de datos reales del alumno y sus métricas en PostgreSQL
         query_metricas = text("""
             SELECT 
                 e.id_estudiante,
-                c.clave AS clave_carrera,
+                e.matricula,
+                CONCAT(e.nombre, ' ', e.apellido_paterno, ' ', COALESCE(e.apellido_materno, '')) AS nombre_completo,
+                COALESCE(c.clave, 'N/A') AS carrera,
                 COALESCE(g.cuatrimestre, 1) AS cuatrimestre_corte,
-                COALESCE(AVG(cal.calificacion), 8.0) AS promedio_cuatri_actual,
+                COALESCE(AVG(cal.calificacion), 8.0) AS promedio_calculado,
                 COALESCE(AVG(cal.calificacion), 8.0) AS promedio_cuat_anterior,
-                COUNT(CASE WHEN cal.calificacion < 7.0 THEN 1 END) AS reprobadas_cuat_actual,
+                COUNT(CASE WHEN cal.calificacion < 7.0 THEN 1 END) AS reprobadas_calculadas,
                 COUNT(CASE WHEN cal.calificacion < 7.0 THEN 1 END) AS reprobadas_acumuladas,
                 COALESCE(AVG(cal.calificacion), 8.0) AS promedio_historico,
-                COALESCE(AVG(asis.porcentaje), 100.0) AS asistencia_porcentaje
+                COALESCE(AVG(asis.porcentaje), 100.0) AS asistencia_calculada
             FROM estudiantes e
             LEFT JOIN carreras c ON e.id_carrera = c.id_carrera
             LEFT JOIN inscripciones i ON e.id_estudiante = i.id_estudiante
@@ -95,22 +239,26 @@ def predecir_riesgo_estudiante(id_estudiante: int, db: Session = Depends(get_db)
             LEFT JOIN calificaciones cal ON cm.id_cursamiento = cal.id_cursamiento
             LEFT JOIN asistencias asis ON cm.id_cursamiento = asis.id_cursamiento
             WHERE e.id_estudiante = :id_estudiante
-            GROUP BY e.id_estudiante, c.clave, g.cuatrimestre;
+            GROUP BY e.id_estudiante, e.matricula, e.nombre, e.apellido_paterno, e.apellido_materno, c.clave, g.cuatrimestre;
         """)
+        
         datos = db.execute(query_metricas, {"id_estudiante": id_estudiante}).fetchone()
 
         if not datos:
             raise HTTPException(status_code=404, detail="Estudiante no encontrado")
 
-        clave_carrera = datos.clave_carrera or ""
+        nombre_completo = datos.nombre_completo.strip()
+        matricula = datos.matricula
+        clave_carrera = datos.carrera
         cuatrimestre_corte = int(datos.cuatrimestre_corte)
-        promedio_cuatri_actual = float(datos.promedio_cuatri_actual)
+        promedio_cuatri_actual = float(datos.promedio_calculado)
         promedio_cuat_anterior = float(datos.promedio_cuat_anterior)
-        reprobadas_cuat_actual = int(datos.reprobadas_cuat_actual)
+        reprobadas_cuat_actual = int(datos.reprobadas_calculadas)
         reprobadas_acumuladas = int(datos.reprobadas_acumuladas)
         promedio_historico = float(datos.promedio_historico)
-        asistencia_porcentaje = float(datos.asistencia_porcentaje)
+        asistencia_porcentaje = float(datos.asistencia_calculada)
 
+        # Variables para el modelo Random Forest
         carrera_ASP = 1 if clave_carrera == "ASP" else 0
         carrera_DGS = 1 if clave_carrera == "DGS" else 0
         carrera_MEC = 1 if clave_carrera == "MEC" else 0
@@ -140,6 +288,7 @@ def predecir_riesgo_estudiante(id_estudiante: int, db: Session = Depends(get_db)
         else:
             riesgo = "bajo"
 
+        # Guardar la predicción en la base de datos
         insert_sql = text("""
             INSERT INTO predicciones_riesgo (id_estudiante, id_modelo, riesgo, probabilidad, fecha_prediccion)
             VALUES (:id_estudiante, 1, :riesgo, :probabilidad, NOW())
@@ -153,11 +302,18 @@ def predecir_riesgo_estudiante(id_estudiante: int, db: Session = Depends(get_db)
         db.commit()
         id_prediccion = res.fetchone()[0]
 
+        # JSON completo de respuesta con compatibilidad de claves
         return {
             "id_prediccion": id_prediccion,
             "id_estudiante": id_estudiante,
+            "matricula": matricula,
+            "nombre_completo": nombre_completo,
+            "carrera": clave_carrera,
+            "promedio": round(promedio_cuatri_actual, 2),
             "promedio_calculado": round(promedio_cuatri_actual, 2),
+            "asistencia": round(asistencia_porcentaje, 2),
             "asistencia_calculada": round(asistencia_porcentaje, 2),
+            "reprobadas": reprobadas_cuat_actual,
             "reprobadas_calculadas": reprobadas_cuat_actual,
             "riesgo": riesgo,
             "probabilidad": probabilidad_porcentaje,
@@ -165,4 +321,80 @@ def predecir_riesgo_estudiante(id_estudiante: int, db: Session = Depends(get_db)
         }
     except Exception as e:
         db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# 3. Endpoint para la Evolución del Riesgo (últimos 7 días)
+@app.get("/api/analisis/evolucion")
+def obtener_evolucion_riesgo(db: Session = Depends(get_db)):
+    try:
+        query = text("""
+            SELECT 
+                TO_CHAR(DATE(fecha_prediccion), 'DD Mon') AS fecha_formato,
+                DATE(fecha_prediccion) AS fecha,
+                COUNT(CASE WHEN riesgo = 'alto' THEN 1 END) AS alto,
+                COUNT(CASE WHEN riesgo = 'medio' THEN 1 END) AS medio,
+                COUNT(CASE WHEN riesgo = 'bajo' THEN 1 END) AS bajo
+            FROM predicciones_riesgo
+            WHERE fecha_prediccion >= CURRENT_DATE - INTERVAL '6 days'
+            GROUP BY DATE(fecha_prediccion), TO_CHAR(DATE(fecha_prediccion), 'DD Mon')
+            ORDER BY DATE(fecha_prediccion) ASC;
+        """)
+        resultados = db.execute(query).fetchall()
+
+        # Construir matriz continua de 7 días (llenando días vacíos con 0)
+        hoy = date.today()
+        dias_map = { (hoy - timedelta(days=i)): {"fecha": (hoy - timedelta(days=i)).strftime("%d %b"), "alto": 0, "medio": 0, "bajo": 0} for i in range(6, -1, -1) }
+
+        for r in resultados:
+            if r.fecha in dias_map:
+                dias_map[r.fecha] = {
+                    "fecha": r.fecha_formato,
+                    "alto": int(r.alto or 0),
+                    "medio": int(r.medio or 0),
+                    "bajo": int(r.bajo or 0)
+                }
+
+        return list(dias_map.values())
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# 4. Endpoint para Diagnóstico Dinámico de Patrones
+@app.get("/api/analisis/patrones")
+def obtener_patrones_detectados(db: Session = Depends(get_db)):
+    try:
+        # Alumnos en Riesgo Alto
+        query_alto = text("""
+            SELECT COUNT(DISTINCT id_estudiante) 
+            FROM predicciones_riesgo 
+            WHERE riesgo = 'alto' AND fecha_prediccion >= NOW() - INTERVAL '7 days';
+        """)
+        cant_alto = db.execute(query_alto).scalar() or 0
+
+        # Alumnos con baja asistencia (< 75%)
+        query_baja_asistencia = text("""
+            SELECT COUNT(DISTINCT i.id_estudiante)
+            FROM asistencias a
+            JOIN cursamiento_materia cm ON a.id_cursamiento = cm.id_cursamiento
+            JOIN inscripciones i ON cm.id_inscripcion = i.id_inscripcion
+            WHERE a.porcentaje < 75.0;
+        """)
+        cant_baja_asistencia = db.execute(query_baja_asistencia).scalar() or 0
+
+        # Alumnos estables (Riesgo Bajo o Asistencia >= 85%)
+        query_estables = text("""
+            SELECT COUNT(DISTINCT id_estudiante) 
+            FROM predicciones_riesgo 
+            WHERE riesgo = 'bajo';
+        """)
+        cant_estables = db.execute(query_estables).scalar() or 0
+
+        return {
+            "alumnos_riesgo_aumento": cant_alto,
+            "alumnos_baja_asistencia": cant_baja_asistencia,
+            "alumnos_estables": cant_estables,
+            "ultima_actualizacion": "Hoy, " + date.today().strftime("%H:%M")
+        }
+    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

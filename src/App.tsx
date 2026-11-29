@@ -12,13 +12,13 @@ import Configuracion from './pages/Configuracion';
 import MiSemaforo from './pages/MiSemaforo';
 import ConfiguracionAlumno from './pages/ConfiguracionAlumno';
 import EnConstruccion from './pages/EnConstruccion';
-import TablaAlumnos from "./components/alumnos/TablaAlumnos";
 
 export default function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
         <Routes>
+          {/* Ruta pública de acceso */}
           <Route path="/login" element={<Login />} />
 
           {/* Pantallas del alumno */}
@@ -44,4 +44,3 @@ export default function App() {
     </BrowserRouter>
   );
 }
-
