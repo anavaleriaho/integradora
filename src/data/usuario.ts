@@ -5,12 +5,12 @@ import { alumnos } from './alumnos';
 export const correoEjemplo = 'candy@proedu.com';
 export const contrasenaEjemplo = 'ProEdu2026';
 
-export const usuarioEjemplo: Usuario = {
+{ /* export const usuarioEjemplo: Usuario = {
   rol: 'personal',
   nombre: 'Candy',
   cargo: 'Trabajadora social',
   correo: correoEjemplo,
-};
+}; */ }
 
 // Ignora guiones, espacios y mayúsculas al comparar matrículas
 const limpiar = (matricula: string) =>

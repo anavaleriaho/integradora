@@ -1,11 +1,32 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { GraduationCap, Percent, CircleAlert, ChevronDown } from 'lucide-react';
 import Header from '../components/Header';
 import { useAuth } from '../auth/useAuth';
-import { buscarAlumno } from '../data/usuario';
-import { materiasReprobadas } from '../data/materias';
+import { obtenerToken } from '../auth/token';
 import type { NivelRiesgo } from '../types';
 import '../styles/alumno.css';
+
+const API = 'http://127.0.0.1:8000';
+
+interface MateriaReprobada {
+  nombre: string;
+  cuatrimestre?: number | null;
+  calificacion: number;
+}
+
+// Lo que responde GET /api/alumno/mi-semaforo
+interface DatosAlumno {
+  matricula: string;
+  nombre: string;
+  carrera: string;
+  cuatrimestre: number | null;
+  riesgo: NivelRiesgo | null;
+  promedio: number | null;
+  asistencia: number | null;
+  reprobadas: number;
+  materias_reprobadas: MateriaReprobada[];
+  factores: string[];
+}
 
 const contenido: Record<
   NivelRiesgo,
@@ -48,12 +69,58 @@ const contenido: Record<
 
 const orden: NivelRiesgo[] = ['alto', 'medio', 'bajo'];
 
-export default function MiSemaforo() {
-  const { usuario } = useAuth();
-  const [verReprobadas, setVerReprobadas] = useState(false);
-  const alumno = usuario?.matricula ? buscarAlumno(usuario.matricula) : undefined;
+// Cuando el alumno todavía no tiene una predicción
+const sinEvaluar = {
+  titulo: 'Aún no tenemos tu evaluación',
+  texto:
+    'El sistema todavía no ha analizado tus datos. Cuando lo haga, aquí verás tu semáforo.',
+  consejos: [
+    'Mientras tanto, mantén tu asistencia y entrega tus trabajos a tiempo.',
+    'Si tienes dudas, acércate con tu tutor.',
+  ],
+};
 
-  if (!alumno) {
+export default function MiSemaforo() {
+  const { cerrarSesion } = useAuth();
+  const [alumno, setAlumno] = useState<DatosAlumno | null>(null);
+  const [cargando, setCargando] = useState(true);
+  const [error, setError] = useState('');
+  const [verReprobadas, setVerReprobadas] = useState(false);
+
+  useEffect(() => {
+    const control = new AbortController();
+    (async () => {
+      try {
+        const res = await fetch(`${API}/api/alumno/mi-semaforo`, {
+          headers: { Authorization: `Bearer ${obtenerToken() ?? ''}` },
+          signal: control.signal,
+        });
+        if (res.status === 401) {
+          cerrarSesion(); // sesión vencida: vuelve al login
+          return;
+        }
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({}));
+          throw new Error(
+            typeof d.detail === 'string' ? d.detail : 'Error al cargar tus datos'
+          );
+        }
+        setAlumno((await res.json()) as DatosAlumno);
+        setError('');
+      } catch (e) {
+        if (control.signal.aborted) return;
+        setError(
+          e instanceof Error ? e.message : 'No se pudieron cargar tus datos.'
+        );
+      } finally {
+        if (!control.signal.aborted) setCargando(false);
+      }
+    })();
+    return () => control.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  if (cargando || error || !alumno) {
     return (
       <>
         <Header
@@ -62,15 +129,17 @@ export default function MiSemaforo() {
         />
         <div className="pagina">
           <p className="ms-vacio">
-            No pudimos encontrar tus datos. Cierra sesión e inicia de nuevo.
+            {cargando
+              ? 'Cargando tus datos...'
+              : error ||
+                'No pudimos encontrar tus datos. Cierra sesión e inicia de nuevo.'}
           </p>
         </div>
       </>
     );
   }
 
-  const info = contenido[alumno.riesgo];
-  const reprobadas = materiasReprobadas[alumno.id] ?? [];
+  const info = alumno.riesgo ? contenido[alumno.riesgo] : sinEvaluar;
   const palabras = alumno.nombre.split(' ');
   const iniciales = palabras
     .slice(0, 2)
@@ -92,13 +161,15 @@ export default function MiSemaforo() {
             <h2>Hola, {palabras[0]}</h2>
             <p>{alumno.carrera}</p>
             <p>
-              Matrícula {alumno.matricula} · Cuatrimestre {alumno.semestre}°
+              Matrícula {alumno.matricula}
+              {alumno.cuatrimestre != null &&
+                ` · Cuatrimestre ${alumno.cuatrimestre}°`}
             </p>
           </div>
         </section>
 
         <div className="ms-fila">
-          <section className={`ms-semaforo ${alumno.riesgo}`}>
+          <section className={`ms-semaforo ${alumno.riesgo ?? ''}`}>
             <div className="ms-luces" aria-hidden="true">
               {orden.map((n) => (
                 <span
@@ -108,7 +179,11 @@ export default function MiSemaforo() {
               ))}
             </div>
             <div>
-              <p className="ms-nivel">Nivel {info.etiqueta}</p>
+              {alumno.riesgo && (
+                <p className="ms-nivel">
+                  Nivel {contenido[alumno.riesgo].etiqueta}
+                </p>
+              )}
               <h2>{info.titulo}</h2>
               <p className="ms-texto">{info.texto}</p>
             </div>
@@ -122,16 +197,20 @@ export default function MiSemaforo() {
                   <GraduationCap size={22} />
                 </span>
                 <span>Promedio</span>
-                <strong>{alumno.promedio.toFixed(1)}</strong>
+                <strong>
+                  {alumno.promedio != null ? alumno.promedio.toFixed(1) : '—'}
+                </strong>
               </li>
               <li>
                 <span className="ms-ind-icono">
                   <Percent size={22} />
                 </span>
                 <span>Asistencia</span>
-                <strong>{alumno.asistencia}%</strong>
+                <strong>
+                  {alumno.asistencia != null ? `${alumno.asistencia}%` : '—'}
+                </strong>
               </li>
-              {reprobadas.length > 0 ? (
+              {alumno.materias_reprobadas.length > 0 ? (
                 <li className="ms-ind-desplegable">
                   <button
                     type="button"
@@ -146,7 +225,9 @@ export default function MiSemaforo() {
                     <span className="ms-ind-texto">
                       Materias reprobadas
                       <small>
-                        {verReprobadas ? 'Toca para ocultar' : 'Toca para ver cuáles son'}
+                        {verReprobadas
+                          ? 'Toca para ocultar'
+                          : 'Toca para ver cuáles son'}
                       </small>
                     </span>
                     <strong>{alumno.reprobadas}</strong>
@@ -158,11 +239,13 @@ export default function MiSemaforo() {
 
                   {verReprobadas && (
                     <div id="ms-reprobadas" className="ms-reprobadas">
-                      {reprobadas.map((m) => (
+                      {alumno.materias_reprobadas.map((m) => (
                         <div key={m.nombre} className="ms-reprobada">
                           <span>
                             {m.nombre}
-                            <small>{m.cuatrimestre}° cuatrimestre</small>
+                            {m.cuatrimestre != null && (
+                              <small>{m.cuatrimestre}° cuatrimestre</small>
+                            )}
                           </span>
                           <div className="ms-calif">
                             <strong>{m.calificacion.toFixed(1)}</strong>
@@ -189,11 +272,17 @@ export default function MiSemaforo() {
         <div className="ms-fila dos">
           <section className="ms-panel">
             <h3>Lo que notamos en tu seguimiento</h3>
-            <ul className={`ms-lista ${alumno.riesgo}`}>
-              {alumno.factores.map((factor) => (
-                <li key={factor}>{factor}</li>
-              ))}
-            </ul>
+            {alumno.factores.length > 0 ? (
+              <ul className={`ms-lista ${alumno.riesgo ?? ''}`}>
+                {alumno.factores.map((factor) => (
+                  <li key={factor}>{factor}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="ms-texto">
+                Por ahora no hay observaciones para mostrar.
+              </p>
+            )}
           </section>
 
           <section className="ms-panel">

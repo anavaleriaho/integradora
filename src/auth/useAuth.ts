@@ -2,6 +2,7 @@ import { createContext, useContext } from 'react';
 
 export interface Usuario {
   rol: 'personal' | 'alumno';
+  id_usuario: number;
   nombre: string;
   cargo: string;
   correo: string;
@@ -10,8 +11,8 @@ export interface Usuario {
 
 export interface AuthContextValue {
   usuario: Usuario | null;
-  iniciarSesion: (correo: string, contrasena: string) => boolean;
-  iniciarSesionAlumno: (matricula: string) => boolean;
+  iniciarSesion: (correo: string, contrasena: string) => Promise<boolean>;
+  iniciarSesionAlumno: (usuario: Usuario, token: string) => void;
   cerrarSesion: () => void;
 }
 

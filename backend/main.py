@@ -1,12 +1,20 @@
+import os
+import re
+import secrets
+import traceback
 from pathlib import Path
+import bcrypt
+import jwt  # pip install pyjwt
 import joblib
 import numpy as np
-from fastapi import FastAPI, Depends, HTTPException
+from dotenv import load_dotenv
+from fastapi import FastAPI, Depends, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from db import get_db
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 
 app = FastAPI(title="API Sistema de Riesgo Académico")
@@ -21,6 +29,7 @@ app.add_middleware(
 )
 
 BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env", override=True)
 MODEL_PATH = BASE_DIR / "modelo_random_forest_proedu_90.joblib"
 
 try:
@@ -79,7 +88,7 @@ def listar_estudiantes(db: Session = Depends(get_db)):
             lista.append({
                 "id_estudiante": r.id_estudiante,
                 "matricula": r.matricula,
-                "nombre_completo": r.nombre_completo.strip(),
+                "nombre_completo": (r.nombre_completo or "").strip(),
                 "carrera": r.carrera,
                 "cuatrimestre": int(r.cuatrimestre),
                 "grupo": r.grupo,
@@ -91,7 +100,7 @@ def listar_estudiantes(db: Session = Depends(get_db)):
             })
         return lista
     except Exception as e:
-        print("Error en listar_estudiantes:", e)
+        traceback.print_exc()  # muestra el error real en la consola de uvicorn
         raise HTTPException(status_code=500, detail=str(e))
     
 # Endpoint 1.3: Listar todos los estudiantes para la Tabla General de React
@@ -398,3 +407,457 @@ def obtener_patrones_detectados(db: Session = Depends(get_db)):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+
+# =====================================================================
+# PERFIL DEL USUARIO (el cargo sale de la tabla roles y es solo lectura)
+# =====================================================================
+class PerfilIn(BaseModel):
+    nombre: str
+    correo: str | None = None
+
+
+@app.get("/api/usuarios/{id_usuario}/perfil")
+def obtener_perfil(id_usuario: int, db: Session = Depends(get_db)):
+    row = db.execute(
+        text("""
+            SELECT u.id_usuario, u.nombre, u.correo, r.nombre AS cargo
+            FROM usuarios u
+            LEFT JOIN roles r ON u.id_rol = r.id_rol
+            WHERE u.id_usuario = :id
+        """),
+        {"id": id_usuario},
+    ).first()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+    return {
+        "id_usuario": row.id_usuario,
+        "nombre": row.nombre or "",
+        "cargo": row.cargo or "",
+        "correo": row.correo or "",
+    }
+
+
+@app.put("/api/usuarios/{id_usuario}/perfil")
+def actualizar_perfil(id_usuario: int, datos: PerfilIn, db: Session = Depends(get_db)):
+    try:
+        result = db.execute(
+            text("""
+                UPDATE usuarios
+                SET nombre = :nombre, correo = :correo
+                WHERE id_usuario = :id
+            """),
+            {
+                "nombre": datos.nombre.strip(),
+                "correo": (datos.correo or "").strip() or None,
+                "id": id_usuario,
+            },
+        )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+    return {"ok": True}
+
+
+# =====================================================================
+# LOGIN DEL PERSONAL (correo o usuario + contraseña con hash bcrypt)
+# =====================================================================
+class LoginIn(BaseModel):
+    identificador: str  # correo o usuario
+    contrasena: str
+
+
+@app.post("/api/login")
+def login(datos: LoginIn, db: Session = Depends(get_db)):
+    row = db.execute(
+        text("""
+            SELECT u.id_usuario, u.nombre, u.usuario, u.correo,
+                   u.contrasena, u.activo, r.nombre AS rol
+            FROM usuarios u
+            LEFT JOIN roles r ON u.id_rol = r.id_rol
+            WHERE LOWER(u.correo) = LOWER(:i) OR LOWER(u.usuario) = LOWER(:i)
+        """),
+        {"i": datos.identificador.strip()},
+    ).first()
+
+    valido = False
+    if row and row.activo and row.contrasena:
+        try:
+            valido = bcrypt.checkpw(datos.contrasena.encode(), row.contrasena.encode())
+        except ValueError:  # la contraseña guardada no es un hash bcrypt
+            valido = False
+
+    if not valido:
+        # mismo mensaje para usuario inexistente, inactivo o clave incorrecta
+        raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos")
+
+    return {
+        "rol": "personal",
+        "id_usuario": row.id_usuario,
+        "nombre": row.nombre,
+        "cargo": row.rol or "",
+        "correo": row.correo or "",
+    }
+
+
+# =====================================================================
+# REGISTRO DEL PERSONAL (protegido con un código de invitación del .env)
+# =====================================================================
+class RegistroIn(BaseModel):
+    nombre: str
+    usuario: str
+    correo: str
+    contrasena: str
+    codigo: str
+
+
+@app.post("/api/registro", status_code=201)
+def registro(datos: RegistroIn, db: Session = Depends(get_db)):
+    esperado = os.getenv("CODIGO_REGISTRO")
+    if not esperado:
+        raise HTTPException(status_code=503, detail="El registro está deshabilitado")
+    if not secrets.compare_digest(datos.codigo.encode(), esperado.encode()):
+        raise HTTPException(status_code=403, detail="Código de invitación incorrecto")
+
+    nombre = datos.nombre.strip()
+    usuario = datos.usuario.strip()
+    correo = datos.correo.strip().lower()
+
+    if not nombre or not usuario:
+        raise HTTPException(status_code=400, detail="Nombre y usuario son obligatorios")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", correo):
+        raise HTTPException(status_code=400, detail="Correo no válido")
+    if len(datos.contrasena) < 8 or len(datos.contrasena.encode()) > 72:
+        raise HTTPException(status_code=400, detail="La contraseña debe tener entre 8 y 72 caracteres")
+
+    existe = db.execute(
+        text("SELECT 1 FROM usuarios WHERE LOWER(correo) = :c OR LOWER(usuario) = LOWER(:u)"),
+        {"c": correo, "u": usuario},
+    ).first()
+    if existe:
+        raise HTTPException(status_code=409, detail="Ese correo o usuario ya está registrado")
+
+    rol = db.execute(
+        text("SELECT id_rol FROM roles WHERE LOWER(nombre) = 'docente'")
+    ).first()
+    if not rol:
+        raise HTTPException(status_code=500, detail="No existe el rol 'Docente' en la tabla roles")
+
+    hash_ = bcrypt.hashpw(datos.contrasena.encode(), bcrypt.gensalt()).decode()
+
+    try:
+        db.execute(
+            text("""
+                INSERT INTO usuarios (nombre, usuario, correo, contrasena, id_rol, activo)
+                VALUES (:nombre, :usuario, :correo, :contrasena, :rol, true)
+            """),
+            {"nombre": nombre, "usuario": usuario, "correo": correo,
+             "contrasena": hash_, "rol": rol.id_rol},
+        )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+    return {"ok": True}
+
+
+
+# =====================================================================
+# ACCESO DEL ALUMNO (matrícula + clave que crea en su primer acceso)
+# La clave se guarda con hash bcrypt y la sesión es un token firmado (JWT).
+# =====================================================================
+JWT_SECRET = os.getenv("JWT_SECRET")
+MAX_INTENTOS = 5
+BLOQUEO_SEG = 60
+
+
+def _limpiar(m: str) -> str:
+    return re.sub(r"[^0-9a-z]", "", m.lower())
+
+
+def _buscar_alumno(db: Session, matricula: str):
+    return db.execute(
+        text("""
+            SELECT id_estudiante, matricula, nombre,
+                   CONCAT_WS(' ', nombre, apellido_paterno, apellido_materno) AS nombre_completo,
+                   contrasena, intentos_fallidos, bloqueado_hasta
+            FROM estudiantes
+            WHERE regexp_replace(lower(matricula), '[^0-9a-z]', '', 'g') = :m
+        """),
+        {"m": _limpiar(matricula)},
+    ).first()
+
+
+def _sesion_alumno(a):
+    if not JWT_SECRET:
+        raise HTTPException(status_code=503, detail="Falta JWT_SECRET en el .env")
+    exp = datetime.now(timezone.utc) + timedelta(hours=8)
+    token = jwt.encode(
+        {"sub": str(a.id_estudiante), "rol": "alumno", "exp": exp},
+        JWT_SECRET, algorithm="HS256",
+    )
+    return {
+        "token": token,
+        "usuario": {
+            "rol": "alumno", "id_usuario": 0, "nombre": a.nombre_completo,
+            "cargo": "Alumno", "correo": "", "matricula": a.matricula,
+        },
+    }
+
+
+def alumno_actual(authorization: str | None = Header(default=None)) -> int:
+    """Devuelve el id_estudiante que viene dentro del token (nunca de la URL)."""
+    if not authorization or not authorization.startswith("Bearer ") or not JWT_SECRET:
+        raise HTTPException(status_code=401, detail="Sesión no válida")
+    try:
+        datos = jwt.decode(authorization[7:], JWT_SECRET, algorithms=["HS256"])
+        if datos.get("rol") != "alumno":
+            raise ValueError("rol")
+        return int(datos["sub"])
+    except Exception:
+        raise HTTPException(status_code=401, detail="Sesión expirada o no válida")
+
+
+class MatriculaIn(BaseModel):
+    matricula: str
+
+
+class ClaveIn(BaseModel):
+    matricula: str
+    clave: str
+
+
+@app.post("/api/alumno/estado")
+def alumno_estado(datos: MatriculaIn, db: Session = Depends(get_db)):
+    a = _buscar_alumno(db, datos.matricula)
+    if not a:
+        raise HTTPException(status_code=404, detail="Matrícula no encontrada")
+    return {"nombre": a.nombre or "", "tiene_clave": bool(a.contrasena)}
+
+
+@app.post("/api/alumno/crear-clave")
+def alumno_crear_clave(datos: ClaveIn, db: Session = Depends(get_db)):
+    if len(datos.clave) < 6 or len(datos.clave.encode()) > 72:
+        raise HTTPException(status_code=400, detail="La clave debe tener entre 6 y 72 caracteres.")
+    a = _buscar_alumno(db, datos.matricula)
+    if not a:
+        raise HTTPException(status_code=404, detail="Matrícula no encontrada")
+    if a.contrasena:
+        raise HTTPException(status_code=409, detail="Este alumno ya tiene una clave.")
+
+    hash_ = bcrypt.hashpw(datos.clave.encode(), bcrypt.gensalt()).decode()
+    try:
+        r = db.execute(
+            text("""
+                UPDATE estudiantes
+                SET contrasena = :h, intentos_fallidos = 0, bloqueado_hasta = NULL
+                WHERE id_estudiante = :id AND contrasena IS NULL
+            """),
+            {"h": hash_, "id": a.id_estudiante},
+        )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    if r.rowcount == 0:
+        raise HTTPException(status_code=409, detail="Este alumno ya tiene una clave.")
+    return _sesion_alumno(a)
+
+
+def _alumno_por_id(db: Session, id_estudiante: int):
+    return db.execute(
+        text("""
+            SELECT id_estudiante, matricula, nombre,
+                   CONCAT_WS(' ', nombre, apellido_paterno, apellido_materno) AS nombre_completo,
+                   contrasena, intentos_fallidos, bloqueado_hasta
+            FROM estudiantes
+            WHERE id_estudiante = :id
+        """),
+        {"id": id_estudiante},
+    ).first()
+
+
+def _cuatrimestre_alumno(db: Session, id_estudiante: int):
+    """Cuatrimestre de su inscripción más reciente (mismo dato en todas sus pantallas)."""
+    return db.execute(
+        text("""
+            SELECT g.cuatrimestre
+            FROM inscripciones i
+            JOIN grupos g ON g.id_grupo = i.id_grupo
+            WHERE i.id_estudiante = :id
+            ORDER BY i.fecha_inscripcion DESC, i.id_inscripcion DESC
+            LIMIT 1
+        """),
+        {"id": id_estudiante},
+    ).scalar()
+
+
+def _comprobar_clave(db: Session, a, clave: str, codigo_fallo: int = 401):
+    """Verifica la clave del alumno con bloqueo por intentos fallidos.
+    Si es correcta reinicia el contador; si no, lanza HTTPException."""
+    ahora = datetime.now(timezone.utc)
+    if a.bloqueado_hasta and a.bloqueado_hasta > ahora:
+        seg = int((a.bloqueado_hasta - ahora).total_seconds()) + 1
+        raise HTTPException(status_code=429, detail=f"Demasiados intentos. Vuelve a intentarlo en {seg} segundos.")
+
+    try:
+        ok = bcrypt.checkpw(clave.encode(), a.contrasena.encode())
+    except ValueError:
+        ok = False
+
+    if ok:
+        db.execute(text("UPDATE estudiantes SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id_estudiante = :id"),
+                   {"id": a.id_estudiante})
+        db.commit()
+        return
+
+    intentos = (a.intentos_fallidos or 0) + 1
+    if intentos >= MAX_INTENTOS:
+        db.execute(text("UPDATE estudiantes SET intentos_fallidos = 0, bloqueado_hasta = :h WHERE id_estudiante = :id"),
+                   {"h": ahora + timedelta(seconds=BLOQUEO_SEG), "id": a.id_estudiante})
+        db.commit()
+        raise HTTPException(status_code=429, detail=f"Demasiados intentos. Vuelve a intentarlo en {BLOQUEO_SEG} segundos.")
+
+    db.execute(text("UPDATE estudiantes SET intentos_fallidos = :n WHERE id_estudiante = :id"),
+               {"n": intentos, "id": a.id_estudiante})
+    db.commit()
+    restantes = MAX_INTENTOS - intentos
+    msg = "queda 1 intento" if restantes == 1 else f"quedan {restantes} intentos"
+    raise HTTPException(status_code=codigo_fallo, detail=f"Clave incorrecta. Te {msg}.")
+
+
+@app.post("/api/alumno/login")
+def alumno_login(datos: ClaveIn, db: Session = Depends(get_db)):
+    a = _buscar_alumno(db, datos.matricula)
+    if not a or not a.contrasena:
+        raise HTTPException(status_code=401, detail="Matrícula o clave incorrectas.")
+    _comprobar_clave(db, a, datos.clave)
+    return _sesion_alumno(a)
+
+
+# =====================================================================
+# CONFIGURACIÓN DEL ALUMNO: ve sus datos (solo lectura) y cambia su clave
+# =====================================================================
+@app.get("/api/alumno/mis-datos")
+def alumno_mis_datos(
+    id_estudiante: int = Depends(alumno_actual),
+    db: Session = Depends(get_db),
+):
+    a = _alumno_por_id(db, id_estudiante)
+    if not a:
+        raise HTTPException(status_code=404, detail="Alumno no encontrado")
+
+    carrera = db.execute(
+        text("""SELECT c.nombre FROM estudiantes e
+                JOIN carreras c ON c.id_carrera = e.id_carrera
+                WHERE e.id_estudiante = :id"""),
+        {"id": id_estudiante},
+    ).scalar()
+
+    return {
+        "nombre": a.nombre_completo,
+        "matricula": a.matricula,
+        "cuatrimestre": _cuatrimestre_alumno(db, id_estudiante),
+        "carrera": carrera or "",
+    }
+
+
+class CambiarClaveIn(BaseModel):
+    clave_actual: str
+    clave_nueva: str
+
+
+@app.post("/api/alumno/cambiar-clave")
+def alumno_cambiar_clave(
+    datos: CambiarClaveIn,
+    id_estudiante: int = Depends(alumno_actual),
+    db: Session = Depends(get_db),
+):
+    if len(datos.clave_nueva) < 6 or len(datos.clave_nueva.encode()) > 72:
+        raise HTTPException(status_code=400, detail="La nueva clave debe tener entre 6 y 72 caracteres.")
+    if datos.clave_nueva == datos.clave_actual:
+        raise HTTPException(status_code=400, detail="La nueva clave debe ser distinta a la actual.")
+
+    a = _alumno_por_id(db, id_estudiante)
+    if not a or not a.contrasena:
+        # clave restablecida por el personal: debe iniciar sesión de nuevo
+        raise HTTPException(status_code=401, detail="Sesión no válida")
+
+    # 403 = la clave actual no coincide (el 401 queda para token inválido)
+    _comprobar_clave(db, a, datos.clave_actual, codigo_fallo=403)
+
+    hash_ = bcrypt.hashpw(datos.clave_nueva.encode(), bcrypt.gensalt()).decode()
+    try:
+        db.execute(text("UPDATE estudiantes SET contrasena = :h WHERE id_estudiante = :id"),
+                   {"h": hash_, "id": id_estudiante})
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"ok": True}
+
+
+# =====================================================================
+# SEMÁFORO DEL ALUMNO: reutiliza la MISMA lógica del personal
+# (obtener_detalle_estudiante y el modelo), pero el id sale del token,
+# así que cada alumno solo puede ver sus propios datos.
+# =====================================================================
+@app.get("/api/alumno/mi-semaforo")
+def mi_semaforo(
+    id_estudiante: int = Depends(alumno_actual),
+    db: Session = Depends(get_db),
+):
+    d = obtener_detalle_estudiante(id_estudiante, db)
+
+    # Una fila por materia (el detalle trae una por evaluación reprobada)
+    por_materia: dict[str, float] = {}
+    for m in d["materias_reprobadas"]:
+        por_materia[m["nombre"]] = min(por_materia.get(m["nombre"], 10.0), m["calificacion"])
+    materias = [{"nombre": n, "calificacion": c} for n, c in por_materia.items()]
+
+    # Riesgo: la última predicción guardada; si aún no tiene, se calcula con el mismo modelo
+    nivel = str(d["riesgo"] or "").strip().lower()
+    riesgo = nivel if nivel in ("alto", "medio", "bajo") else None
+    if riesgo is None and modelo_rf is not None:
+        try:
+            riesgo = predecir_riesgo_estudiante(id_estudiante, db)["riesgo"]
+        except Exception:
+            riesgo = None
+
+    carrera = db.execute(
+        text("""SELECT c.nombre FROM estudiantes e
+                JOIN carreras c ON c.id_carrera = e.id_carrera
+                WHERE e.id_estudiante = :id"""),
+        {"id": id_estudiante},
+    ).scalar()
+
+    factores = []
+    if 0 < d["asistencia"] < 75:
+        factores.append("Tu asistencia está por debajo del 75 %.")
+    if materias:
+        factores.append(f"Tienes {len(materias)} materia(s) reprobada(s).")
+    if 0 < d["promedio"] < 8:
+        factores.append("Tu promedio general es bajo: conviene reforzar tus materias.")
+
+    return {
+        "matricula": d["matricula"],
+        "nombre": d["nombre_completo"],
+        "carrera": carrera or d["carrera"],
+        "cuatrimestre": _cuatrimestre_alumno(db, id_estudiante) or d["cuatrimestre"],
+        "riesgo": riesgo,
+        "promedio": d["promedio"] or None,
+        "asistencia": d["asistencia"] or None,
+        "reprobadas": len(materias),
+        "materias_reprobadas": materias,
+        "factores": factores,
+    }
+

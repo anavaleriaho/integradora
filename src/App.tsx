@@ -2,6 +2,7 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import AuthProvider from './auth/AuthProvider';
 import RutaProtegida from './auth/RutaProtegida';
 import Login from './pages/Login';
+import Registro from './pages/Registro';
 import PanelGeneral from './pages/PanelGeneral';
 import Alertas from './pages/Alertas';
 import Analisis from './pages/Analisis';
@@ -12,14 +13,17 @@ import Configuracion from './pages/Configuracion';
 import MiSemaforo from './pages/MiSemaforo';
 import ConfiguracionAlumno from './pages/ConfiguracionAlumno';
 import EnConstruccion from './pages/EnConstruccion';
+import Terminos from './pages/TerminosPrivacidad';
+import TablaAlumnos from "./components/alumnos/TablaAlumnos";
 
 export default function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
         <Routes>
-          {/* Ruta pública de acceso */}
           <Route path="/login" element={<Login />} />
+          <Route path="/registro" element={<Registro />} />
+          <Route path="/terminos" element={<Terminos />} />
 
           {/* Pantallas del alumno */}
           <Route element={<RutaProtegida rol="alumno" />}>
